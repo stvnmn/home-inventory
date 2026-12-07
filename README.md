@@ -10,8 +10,8 @@ A self-hosted household inventory tracker. Log items in and out (by barcode scan
 - Expiration tracking with warnings for items expiring soon
 - Pushover notifications, configured from the Settings page (with a test button)
 - Search, filters, alerts view, history with undo, edit/delete
-- Local accounts (shared inventory) with a login page
-- Responsive, mobile-friendly layout
+- Local accounts (shared inventory) with a login page; new sign-ups can be turned off in Settings
+- Responsive, mobile-friendly layout with thumb-sized buttons; can be added to your phone's home screen as an app
 
 ## Requirements
 
@@ -48,7 +48,7 @@ After installing the dependencies as shown above, run this from the repository r
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-The tests cover per-unit expiration edits, usage averages, and restock timing. They use a temporary database and do not modify your inventory. Running them is optional and is not required to deploy the app.
+The tests cover per-unit expiration edits, usage averages, restock timing and alerts, history ordering, login lockouts, the registration setting, and which files load without logging in. They use a temporary database and do not modify your inventory. Running them is optional and is not required to deploy the app. GitHub Actions also runs them on every push and pull request, and a container image is only published if they pass.
 
 ## Configuration
 
@@ -71,11 +71,12 @@ Browsers only allow camera access on HTTPS (or `localhost`). Scanning uses [barc
 ## How it works
 
 - **Log in:** scan or type a barcode, choose an existing category or add a new one, and enter a quantity and optional expiry date. The date applies to each unit added in that operation.
-- **Edit stock:** in **Items**, select **Edit** to set or clear the expiration date for each unit in stock. Save each date separately; editing one unit does not change the others.
+- **Add stock:** on an item, select **+ Stock** to choose a quantity and an optional expiration date.
+- **Edit stock:** in **Items**, select **More…** to rename or recategorize the item, discard one unit, delete it, or set or clear the expiration date for each unit in stock. Save each date separately; editing one unit does not change the others.
 - **Start using:** marks one sealed unit as in use (soonest-expiring first). Items show an **In use** tag and a filter chip.
 - **Log used up:** marks one unit finished, the one in use first, otherwise soonest-expiring.
 - **Prediction:** the app averages the duration of all units ever marked used up for that product; discarded units are excluded. Each duration runs from the date it was opened, or, if not logged, from its added date or the previous finished unit's date, whichever is later. Each duration is at least one day. The predicted run-out is the earliest currently open unit's opened date (or, if none is open, the first in-stock unit's added date or the previous finish date, whichever is later), plus the average duration times all units in stock, rounded to whole days. A prediction needs at least one finished unit.
-- **Turnover:** above the Items filters, the fastest and slowest rankings show up to five products each, ordered by that same all-time average days per used-up unit. They include out-of-stock products, ignore Items filters, and show the number of used-up units behind each average. Products without usage history are omitted; a product can appear in both lists.
+- **Turnover:** in the collapsible **Item turnover** section above the Items filters, the fastest and slowest rankings show up to five products each, ordered by that same all-time average days per used-up unit. They include out-of-stock products, ignore Items filters, and show the number of used-up units behind each average. Products without usage history are omitted; a product can appear in both lists.
 - **Restock:** an item is marked for restock starting the configured lead time before its predicted run-out date and stays marked afterward, or when it is out of stock and has at least one finished unit. The default lead time is 14 days and can be changed in **Settings → Alert timing**.
 - **Alerts:** checked hourly, each alert is sent once. Use **Settings → Run alert check now** to trigger a check manually.
 

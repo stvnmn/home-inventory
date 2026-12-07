@@ -23,6 +23,7 @@ SETTING_DEFAULTS = {
     "pushover_user": os.getenv("PUSHOVER_USER_KEY", ""),
     "restock_lead_days": "14",
     "expiry_warn_days": "30",
+    "allow_registration": "1",
 }
 SESSION_DAYS = 30
 CHECK_INTERVAL_SECONDS = int(os.getenv("CHECK_INTERVAL_SECONDS", "3600"))
@@ -156,18 +157,43 @@ def user_exists() -> bool:
         return c.execute("SELECT 1 FROM users LIMIT 1").fetchone() is not None
 
 
-failures: dict = {}  # client ip -> (count, locked_until)
+def registration_open() -> bool:
+    """New accounts can be created if Settings allows it, or if nobody can log in yet."""
+    return get_setting("allow_registration") != "0" or not user_exists()
 
 
-def check_throttle(ip: str):
-    count, until = failures.get(ip, (0, 0))
-    if until > time.time():
-        raise HTTPException(429, f"Too many attempts. Try again in {int(until - time.time())}s")
+# Failed logins are counted per username and client IP, so behind a reverse proxy (where every
+# client shares the proxy's IP) one person's typos don't lock out the rest of the household.
+# A looser per-IP limit still slows down guessing across many usernames.
+USER_FAILURE_LIMIT = 5
+IP_FAILURE_LIMIT = 20
+LOCKOUT_SECONDS = 60
+failures: dict = {}  # throttle key -> (count, locked_until)
 
 
-def record_failure(ip: str):
-    count = failures.get(ip, (0, 0))[0] + 1
-    failures[ip] = (0, time.time() + 60) if count >= 5 else (count, 0)
+def throttle_keys(ip: str, username: str = "") -> list:
+    keys = [("ip", ip)]
+    if username:
+        keys.append(("user", ip, username.strip().lower()))
+    return keys
+
+
+def check_throttle(ip: str, username: str = ""):
+    now = time.time()
+    until = max(failures.get(k, (0, 0))[1] for k in throttle_keys(ip, username))
+    if until > now:
+        raise HTTPException(429, f"Too many attempts. Try again in {int(until - now) + 1}s")
+
+
+def record_failure(ip: str, username: str = ""):
+    for key in throttle_keys(ip, username):
+        limit = IP_FAILURE_LIMIT if key[0] == "ip" else USER_FAILURE_LIMIT
+        count = failures.get(key, (0, 0))[0] + 1
+        failures[key] = (0, time.time() + LOCKOUT_SECONDS) if count >= limit else (count, 0)
+
+
+def clear_failures(ip: str, username: str):
+    failures.pop(("user", ip, username.strip().lower()), None)
 
 
 def product_stats(c, product_id: int, today: date, lead_days: int = 14) -> dict:
@@ -334,13 +360,18 @@ async def lifespan(app):
 
 app = FastAPI(title="Home Inventory", lifespan=lifespan)
 
-PUBLIC_PATHS = {"/login", "/api/auth/status", "/api/auth/login", "/api/auth/signup"}
+# The login page and home-screen icons must load without a session (browsers fetch the
+# manifest and its icons without cookies). Exact paths only, so "../" tricks can't widen it.
+PUBLIC_PATHS = {
+    "/login", "/api/auth/status", "/api/auth/login", "/api/auth/signup", "/static/login.html",
+    "/manifest.webmanifest", "/static/icons/icon-180.png", "/static/icons/icon-192.png", "/static/icons/icon-512.png",
+}
 
 
 @app.middleware("http")
 async def require_login(request: Request, call_next):
     path = request.url.path
-    if path in PUBLIC_PATHS or path == "/static/login.html" or valid_session(request.cookies.get("session")):
+    if path in PUBLIC_PATHS or valid_session(request.cookies.get("session")):
         return await call_next(request)
     if path.startswith("/api/"):
         return JSONResponse({"detail": "Not logged in"}, status_code=401)
@@ -372,13 +403,19 @@ def login_page():
 
 @app.get("/api/auth/status")
 def auth_status(request: Request):
-    return {"setup_needed": not user_exists(), "logged_in": valid_session(request.cookies.get("session")) is not None}
+    return {
+        "setup_needed": not user_exists(),
+        "registration_open": registration_open(),
+        "logged_in": valid_session(request.cookies.get("session")) is not None,
+    }
 
 
 @app.post("/api/auth/signup")
 def auth_signup(body: Credentials, request: Request):
     ip = request.client.host if request.client else "?"
     check_throttle(ip)
+    if not registration_open():
+        raise HTTPException(403, "New account registration is turned off")
     username = body.username.strip()
     if not 1 <= len(username) <= 40 or len(body.password) < 8:
         raise HTTPException(400, "Username required (max 40 chars) and password must be at least 8 characters")
@@ -399,14 +436,14 @@ DUMMY_HASH = hash_password("dummy-password")
 @app.post("/api/auth/login")
 def auth_login(body: Credentials, request: Request):
     ip = request.client.host if request.client else "?"
-    check_throttle(ip)
+    check_throttle(ip, body.username)
     user = get_user(body.username.strip())
     # Hash against a dummy when the user is unknown so response time doesn't reveal valid usernames.
     ok = verify_password(body.password, user["password_hash"] if user else DUMMY_HASH) and user is not None
     if not ok:
-        record_failure(ip)
+        record_failure(ip, body.username)
         raise HTTPException(401, "Wrong username or password")
-    failures.pop(ip, None)
+    clear_failures(ip, body.username)
     resp = JSONResponse({"ok": True})
     set_session_cookie(request, resp, user["username"])
     return resp
@@ -466,6 +503,11 @@ def api_add_product(body: ProductIn):
         return {"id": cur.lastrowid}
 
 
+def reset_restock_alerts(c, product_id: int):
+    """Lets restock alerts fire again for the product's next run-out once it has stock again."""
+    c.execute("DELETE FROM notified WHERE key LIKE ?", (f"restock:{product_id}:%",))
+
+
 @app.post("/api/stock")
 def api_stock_in(body: StockIn):
     if not 1 <= body.quantity <= 100:
@@ -478,6 +520,7 @@ def api_stock_in(body: StockIn):
                 "INSERT INTO units (product_id, added_on, expires_on) VALUES (?,?,?)",
                 (body.product_id, date.today().isoformat(), body.expires_on.isoformat() if body.expires_on else None),
             )
+        reset_restock_alerts(c, body.product_id)
         c.commit()
     return {"ok": True}
 
@@ -575,6 +618,7 @@ def api_config(request: Request):
         "pushover_configured": bool(get_setting("pushover_token") and get_setting("pushover_user")),
         "pushover_user": get_setting("pushover_user"),
         "username": valid_session(request.cookies.get("session")),
+        "allow_registration": get_setting("allow_registration") != "0",
     }
 
 
@@ -583,6 +627,7 @@ class SettingsIn(BaseModel):
     pushover_user: Optional[str] = None
     restock_lead_days: Optional[int] = None
     expiry_warn_days: Optional[int] = None
+    allow_registration: Optional[bool] = None
 
 
 @app.put("/api/settings")
@@ -597,6 +642,8 @@ def api_save_settings(body: SettingsIn):
         set_setting("pushover_user", body.pushover_user.strip())
     if body.pushover_token:
         set_setting("pushover_token", body.pushover_token.strip())
+    if body.allow_registration is not None:
+        set_setting("allow_registration", "1" if body.allow_registration else "0")
     return {"ok": True}
 
 
@@ -640,7 +687,9 @@ def api_history():
     with closing(db()) as c:
         rows = c.execute(
             "SELECT u.id, p.name, u.added_on, u.expires_on, u.opened_on, u.finished_on, u.discarded FROM units u "
-            "JOIN products p ON p.id=u.product_id ORDER BY u.id DESC LIMIT 200"
+            "JOIN products p ON p.id=u.product_id "
+            # Most recent activity first, so a unit added long ago but used up today still shows.
+            "ORDER BY MAX(u.added_on, COALESCE(u.opened_on, ''), COALESCE(u.finished_on, '')) DESC, u.id DESC LIMIT 200"
         ).fetchall()
     return [dict(r) for r in rows]
 
@@ -681,7 +730,10 @@ def api_edit_unit(unit_id: int, body: UnitExpiryPatch):
 @app.post("/api/units/{unit_id}/unfinish")
 def api_unfinish(unit_id: int):
     with closing(db()) as c:
+        unit = c.execute("SELECT product_id FROM units WHERE id=?", (unit_id,)).fetchone()
         c.execute("UPDATE units SET finished_on=NULL, discarded=0 WHERE id=?", (unit_id,))
+        if unit:
+            reset_restock_alerts(c, unit["product_id"])
         c.commit()
     return {"ok": True}
 
@@ -743,6 +795,11 @@ def api_delete_category(name: str):
         c.execute("DELETE FROM categories WHERE name=?", (name,))
         c.commit()
     return {"ok": True}
+
+
+@app.get("/manifest.webmanifest")
+def manifest():
+    return FileResponse(os.path.join(STATIC_DIR, "manifest.webmanifest"), media_type="application/manifest+json")
 
 
 @app.get("/")

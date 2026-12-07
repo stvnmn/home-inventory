@@ -4,6 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Home Inventory</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/static/icons/icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Inventory">
+<meta name="theme-color" content="#111827" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1b1e25" media="(prefers-color-scheme: dark)">
 <script src="/static/barcode-detector.js"></script>
 <style>
   :root { color-scheme: light dark; --bg:#f3f4f6; --card:#fff; --ink:#111827; --muted:#6b7280; --brand:#2563eb; --bad:#dc2626; --warn:#d97706; --ok:#059669;
@@ -61,13 +67,24 @@
   @media (max-width: 380px) { .stats { grid-template-columns: repeat(2, 1fr); } }
   .stat b { font-size: 1.4rem; display: block; }
   .turnover { margin: 10px 0 16px; }
-  .turnover h2 { margin-bottom: 4px; font-size: 1.1rem; }
+  .turnover summary { cursor: pointer; font-weight: 700; font-size: 1.05rem; padding: 8px 0; }
+  .turnover summary .muted { font-weight: 400; }
   .turnover h3 { margin: 0 0 8px; font-size: 1rem; }
   .turnover ol { margin: 0; padding-left: 1.5em; }
   .turnover li { padding: 4px 0; overflow-wrap: anywhere; }
   #reader { width: 100%; position: relative; display: none; margin: 8px 0; }
   #reader video { width: 100%; border-radius: 8px; background: #000; display: block; }
   #reader .guide { position: absolute; left: 6%; right: 6%; top: 30%; bottom: 30%; border: 2px solid #22c55e; border-radius: 8px; pointer-events: none; }
+  .stepper { display: flex; gap: 6px; align-items: center; }
+  .stepper input { text-align: center; flex: 1; }
+  .stepper button { min-width: 44px; font-size: 1.2rem; }
+  .danger-zone { border-top: 1px solid var(--border); margin-top: 12px; padding-top: 4px; }
+  /* Touch screens: buttons and chips at least ~44px tall so they're easy to hit with a thumb. */
+  @media (pointer: coarse) {
+    button.b, .chip { min-height: 44px; }
+    button.sm { min-height: 40px; padding: 8px 12px; font-size: .9rem; }
+    .actions { gap: 8px; }
+  }
   #toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: #374151; border: 1px solid #4b5563; color: #fff; padding: 10px 16px; border-radius: 8px; display: none; z-index: 20; }
 </style>
 </head>
@@ -89,14 +106,14 @@
       <div class="stat"><b id="sExpiring">0</b><span class="muted">Expiring</span></div>
       <div class="stat" id="wasteCard"><b id="sWaste">0</b><span class="muted">Discarded (30d)</span></div>
     </div>
-    <section class="turnover" aria-labelledby="turnoverTitle">
-      <h2 id="turnoverTitle">Item turnover</h2>
+    <details class="turnover" id="turnover">
+      <summary>Item turnover <span class="muted">· fastest and slowest used</span></summary>
       <p class="muted">All products ranked by average days per used-up unit, across all recorded history. Discarded units are excluded; fewer days means faster turnover. Rankings are independent of filters.</p>
       <div class="grid">
         <div class="card"><h3>Fastest turnover</h3><div id="fastTurnover"></div></div>
         <div class="card"><h3>Slowest turnover</h3><div id="slowTurnover"></div></div>
       </div>
-    </section>
+    </details>
     <div class="filters">
       <input id="search" type="search" placeholder="Search items or category…">
       <select id="catFilter" aria-label="Filter by category"></select>
@@ -178,6 +195,10 @@
       <p class="muted" id="whoami"></p>
       <input id="curPw" type="password" placeholder="Current password" autocomplete="current-password">
       <input id="newPw" type="password" placeholder="New password (min 8 characters)" autocomplete="new-password">
+      <label class="muted" style="display:flex;gap:8px;align-items:center;margin:8px 0">
+        <input id="allowReg" type="checkbox" style="width:auto;margin:0"> Allow new accounts
+      </label>
+      <p class="muted">Turn this off once everyone has an account. While it's on, anyone who can open this app can create an account and see and change the whole inventory. Existing accounts can still log in.</p>
       <div class="actions">
         <button class="b" id="changePw">Change password</button>
         <button class="b alt" id="logoutBtn">Log out</button>
@@ -195,6 +216,24 @@
     <div class="actions"><button class="b" type="submit">Save</button><button class="b alt" type="button" id="editCancel">Cancel</button></div>
   </form>
   <div id="editUnits"></div>
+  <div class="actions danger-zone">
+    <button class="b sm danger" type="button" id="editDiscard">Discard one (waste)</button>
+    <button class="b sm alt danger" type="button" id="editDelete">Delete item</button>
+  </div>
+</dialog>
+<dialog id="stockDlg">
+  <form id="stockForm" method="dialog">
+    <strong id="stockTitle">Add stock</strong>
+    <label class="muted" for="stockQty">Quantity</label>
+    <div class="stepper">
+      <button class="b alt" type="button" id="stockMinus" aria-label="One fewer">−</button>
+      <input id="stockQty" type="number" min="1" max="100" value="1" inputmode="numeric">
+      <button class="b alt" type="button" id="stockPlus" aria-label="One more">+</button>
+    </div>
+    <label class="muted" for="stockExp">Expiration date (optional, applies to each unit)</label>
+    <input id="stockExp" type="date">
+    <div class="actions"><button class="b ok" type="submit">Add to stock</button><button class="b alt" type="button" id="stockCancel">Cancel</button></div>
+  </form>
 </dialog>
 <div id="toast"></div>
 
@@ -203,19 +242,27 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let items = [], categories = [], waste = {total: 0, last_30_days: 0, top: []}, cfg = {expiry_warn_days: 30}, filter = 'all', currentProductId = null;
 
+// FastAPI validation errors (422) return detail as a list of {loc, msg} objects.
+function errorText(detail) {
+  if (Array.isArray(detail)) return detail.map(d => {
+    const field = (d.loc || []).filter(x => x !== 'body').join('.');
+    return (field ? field + ': ' : '') + (d.msg || 'invalid value');
+  }).join('; ');
+  return typeof detail === 'string' ? detail : '';
+}
 async function api(url, method, body) {
   const opts = {method: method || 'GET'};
   if (body !== undefined) { opts.headers = {'Content-Type': 'application/json'}; opts.body = JSON.stringify(body); }
   const r = await fetch(url, opts);
   if (!r.ok) {
     if (r.status === 401) { location.href = '/login'; return new Promise(() => {}); }
-    let d; try { d = (await r.json()).detail; } catch (e) {} throw new Error(d || r.statusText);
+    let d; try { d = errorText((await r.json()).detail); } catch (e) {} throw new Error(d || r.statusText || 'Request failed');
   }
   return r.json();
 }
 let toastTimer;
 function toast(t) { const el = $('toast'); el.textContent = t; el.style.display = 'block'; clearTimeout(toastTimer); toastTimer = setTimeout(() => el.style.display = 'none', 2500); }
-const guard = fn => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message); } };
+const guard = fn => async (...a) => { try { return await fn(...a); } catch (e) { toast(e.message); } };
 
 function show(view) {
   document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === view));
@@ -253,12 +300,10 @@ function card(p) {
       ${p.next_expiry ? `<br>Next expiry ${p.next_expiry}` : ''}
     </div>
     <div class="actions">
-      <button class="b sm ok" onclick="quickAdd(${p.id})">+1 stock</button>
+      <button class="b sm ok" onclick="quickAdd(${p.id})">+ Stock</button>
       ${p.in_stock > p.in_use ? `<button class="b sm" onclick="startUse(${p.id})">Start using</button>` : ''}
       ${p.in_stock ? `<button class="b sm alt" onclick="finish(${p.id})">Used up</button>` : ''}
-      ${p.in_stock ? `<button class="b sm danger" onclick="discard(${p.id})">Discard</button>` : ''}
-      <button class="b sm alt" onclick="editItem(${p.id})">Edit</button>
-      <button class="b sm alt danger" onclick="delItem(${p.id})">Delete</button>
+      <button class="b sm alt" onclick="editItem(${p.id})" aria-label="Edit, discard or delete ${esc(p.name)}">More…</button>
     </div>
   </div>`;
 }
@@ -317,7 +362,9 @@ function renderAlerts() {
   $('sItems').textContent = items.length; $('sRestock').textContent = restock.length; $('sExpiring').textContent = expiring.length;
 }
 
+let lastLoad = 0;
 async function load() {
+  lastLoad = Date.now();
   [items, cfg, categories, waste] = await Promise.all([api('/api/products'), api('/api/config'), api('/api/categories'), api('/api/waste')]);
   $('sWaste').textContent = waste.last_30_days;
   $('wasteCard').title = `${waste.total} discarded all time` + (waste.top.length ? '. Most: ' + waste.top.map(t => `${t.name} (${t.n})`).join(', ') : '');
@@ -326,6 +373,7 @@ async function load() {
   $('poUser').value = cfg.pushover_user || '';
   $('leadDays').value = cfg.restock_lead_days; $('warnDays').value = cfg.expiry_warn_days;
   $('whoami').textContent = `Signed in as ${cfg.username}`;
+  $('allowReg').checked = cfg.allow_registration;
   renderItems(); renderTurnover(); renderAlerts();
 }
 
@@ -365,13 +413,24 @@ const discard = guard(async id => {
 window.discard = discard;
 const startUse = guard(async id => { await api('/api/open', 'POST', {product_id: id}); toast('Marked in use'); await load(); });
 window.startUse = startUse;
-window.quickAdd = guard(async id => {
-  const exp = prompt('Expiration date (YYYY-MM-DD, blank for none)?', '');
-  if (exp === null) return;
-  const qty = parseInt(prompt('Quantity?', '1'), 10);
-  if (!qty) return;
-  await api('/api/stock', 'POST', {product_id: id, quantity: qty, expires_on: exp.trim() || null});
-  toast('Stocked'); await load();
+let stockingId = null;
+window.quickAdd = id => {
+  const p = items.find(x => x.id === id);
+  stockingId = id;
+  $('stockTitle').textContent = `Add stock: ${p ? p.name : ''}`;
+  $('stockQty').value = 1; $('stockExp').value = '';
+  $('stockDlg').showModal();
+};
+const stepQty = d => { $('stockQty').value = Math.min(100, Math.max(1, (parseInt($('stockQty').value, 10) || 1) + d)); };
+$('stockMinus').onclick = () => stepQty(-1);
+$('stockPlus').onclick = () => stepQty(1);
+$('stockCancel').onclick = () => $('stockDlg').close();
+$('stockForm').onsubmit = guard(async e => {
+  e.preventDefault();
+  const qty = parseInt($('stockQty').value, 10);
+  if (!(qty >= 1 && qty <= 100)) throw new Error('Quantity must be 1-100');
+  await api('/api/stock', 'POST', {product_id: stockingId, quantity: qty, expires_on: $('stockExp').value || null});
+  $('stockDlg').close(); toast(`Added ${qty} to stock`); await load();
 });
 let editingId = null;
 async function loadEditUnits(id) {
@@ -392,6 +451,7 @@ window.editItem = guard(async id => {
   $('editName').value = p.name;
   $('editCat').value = p.category || '';
   $('editUnits').innerHTML = '<p class="muted">Loading stock…</p>';
+  $('editDiscard').style.display = p.in_stock ? '' : 'none';
   $('editDlg').showModal();
   await loadEditUnits(id);
 });
@@ -401,6 +461,14 @@ window.saveUnitExpiry = guard(async id => {
   await load();
 });
 $('editCancel').onclick = () => $('editDlg').close();
+$('editDiscard').onclick = guard(async () => {
+  const id = editingId;
+  await discard(id);
+  const p = items.find(x => x.id === id);
+  if (!p || !p.in_stock) $('editDiscard').style.display = 'none';
+  await loadEditUnits(id);
+});
+$('editDelete').onclick = guard(async () => { if (await delItem(editingId)) $('editDlg').close(); });
 $('editForm').onsubmit = guard(async e => {
   e.preventDefault();
   await api('/api/products/' + editingId, 'PATCH', {name: $('editName').value, category: $('editCat').value});
@@ -408,8 +476,9 @@ $('editForm').onsubmit = guard(async e => {
 });
 window.delItem = guard(async id => {
   const p = items.find(x => x.id === id);
-  if (!confirm(`Delete "${p.name}" and all its history?`)) return;
+  if (!confirm(`Delete "${p.name}" and all its history?`)) return false;
   await api('/api/products/' + id, 'DELETE'); toast('Deleted'); await load();
+  return true;
 });
 
 async function loadHistory() {
@@ -448,6 +517,12 @@ $('changePw').onclick = guard(async () => {
   await api('/api/auth/password', 'POST', {current_password: $('curPw').value, new_password: $('newPw').value});
   $('curPw').value = $('newPw').value = ''; toast('Password changed');
 });
+$('allowReg').onchange = guard(async () => {
+  const on = $('allowReg').checked;
+  try { await api('/api/settings', 'PUT', {allow_registration: on}); }
+  catch (e) { $('allowReg').checked = !on; throw e; }
+  toast(on ? 'New accounts allowed' : 'New account registration turned off');
+});
 $('logoutBtn').onclick = async () => { await fetch('/api/auth/logout', {method: 'POST'}); location.href = '/login'; };
 
 // Add / scan
@@ -478,6 +553,15 @@ async function lookup() {
     toast(r.suggested_name ? 'Found online — confirm the name' : 'Unknown barcode — enter a name');
   }
 }
+// For Start using / Used up / Discard: these need stock, so never create a new product for them.
+function existingProductId() {
+  if (currentProductId) return currentProductId;
+  const name = $('name').value.trim();
+  if (!name) throw new Error('Enter a name');
+  const existing = items.find(p => p.name.toLowerCase() === name.toLowerCase());
+  if (!existing) throw new Error(`"${name}" isn't in your inventory yet. Log it in first.`);
+  return existing.id;
+}
 async function ensureProduct() {
   const category = selectedCategory();
   if (currentProductId) {
@@ -507,9 +591,9 @@ $('saveBtn').onclick = guard(async () => {
   await api('/api/stock', 'POST', {product_id: id, quantity: +$('qty').value || 1, expires_on: $('exp').value || null});
   toast('Logged in'); resetForm(); await load(); show('items');
 });
-$('useBtn').onclick = guard(async () => { await startUse(await ensureProduct()); resetForm(); });
-$('finishBtn').onclick = guard(async () => { await finish(await ensureProduct()); resetForm(); });
-$('discardBtn').onclick = guard(async () => { await discard(await ensureProduct()); resetForm(); });
+$('useBtn').onclick = guard(async () => { await startUse(existingProductId()); resetForm(); });
+$('finishBtn').onclick = guard(async () => { await finish(existingProductId()); resetForm(); });
+$('discardBtn').onclick = guard(async () => { await discard(existingProductId()); resetForm(); });
 
 // Scanning uses a WebAssembly (zxing-cpp) barcode detector bundled in /static, so it works
 // on iPhone Safari, which has no native BarcodeDetector.
@@ -573,6 +657,15 @@ $('scanBtn').onclick = async () => {
   }
 };
 
+// Remember whether the turnover section was opened.
+$('turnover').open = localStorage.getItem('turnoverOpen') === '1';
+$('turnover').ontoggle = () => localStorage.setItem('turnoverOpen', $('turnover').open ? '1' : '0');
+// Pick up changes made by others when the app comes back to the foreground (e.g. switching apps on a phone).
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible' || Date.now() - lastLoad < 30000) return;
+  load().catch(e => toast(e.message));
+  if ($('history').classList.contains('active')) loadHistory().catch(e => toast(e.message));
+});
 load().catch(e => toast(e.message));
 </script>
 </body>
