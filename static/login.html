@@ -4,6 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Home Inventory - Sign in</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/static/icons/icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Inventory">
 <style>
   :root { color-scheme: light dark; --bg:#f3f4f6; --card:#fff; --ink:#111827; --muted:#6b7280; --border:#d1d5db; --field:#fff; }
   @media (prefers-color-scheme: dark) { :root { --bg:#0f1115; --card:#1b1e25; --ink:#e5e7eb; --muted:#9ca3af; --border:#374151; --field:#12141a; } }
@@ -44,6 +48,7 @@ $('toggle').onclick = e => { e.preventDefault(); mode(!signup); };
 fetch('/api/auth/status').then(r => r.json()).then(s => {
   if (s.logged_in) location.href = '/';
   else if (s.setup_needed) mode(true);
+  if (!s.registration_open) $('toggle').style.display = 'none';
 });
 $('f').onsubmit = async e => {
   e.preventDefault();
@@ -54,7 +59,10 @@ $('f').onsubmit = async e => {
     body: JSON.stringify({username: $('u').value, password: $('p').value}),
   });
   if (r.ok) location.href = '/';
-  else $('err').textContent = (await r.json()).detail || 'Failed';
+  else {
+    let d; try { d = (await r.json()).detail; } catch (e) {}
+    $('err').textContent = typeof d === 'string' ? d : 'Something went wrong. Check your entries and try again.';
+  }
 };
 </script>
 </body>
